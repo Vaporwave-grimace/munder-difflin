@@ -4765,6 +4765,12 @@ async function processSpawnRequest(filePath: string): Promise<void> {
     brokerEnv.MD_BROKER_URL = integrationBroker.url();
     brokerEnv.MD_BROKER_TOKEN = token;
   }
+  // Hot-swap fallback: AGY workers that hit quota/429 can swap GEMINI_API_KEY to
+  // this secondary key. Passed in env at spawn so the worker sees it as $GEMINI_API_KEY_2.
+  if (raw.provider === 'antigravity') {
+    const key2 = process.env['GEMINI_API_KEY_2'];
+    if (key2) brokerEnv['GEMINI_API_KEY_2'] = key2;
+  }
   const spawnOpts: AgentSpawnOptions = {
     id: workerId, cwd, command: bin, cols: 120, rows: 32,
     args: launch.args,
@@ -4816,7 +4822,10 @@ async function processSpawnRequest(filePath: string): Promise<void> {
       ? buildAutonomousRequestProtocol(slack.channel, slack.thread_ts, slackReplyScriptPath())
       : '[AUTONOMOUS WORKER TASK — no interactive human is watching. Work autonomously; do not ask interactive questions.] The task starts now: ';
     const suffix = `\n\n[CAPABILITIES] Before you start, consult your capability catalog — run the \`/capabilities\` skill (or read \`$AGENT_DIR/.claude/skills/capabilities/SKILL.md\`). It lists your temporal date-range skills (\`/today\`, \`/last30Days\`, \`/lastQuarter\`, …) and the integrations available to you (reached via the loopback broker) and how to call each. For any time-scoped work, resolve the dates with those skills instead of computing them by hand.\n\n[WORKER COMPLETION] When finished, signal done by sending ONE outbox message to god with "act":"done" and a short result summary — that releases this ephemeral worker (terminal closed; your branch is handed to god). Do NOT push to any remote; god is the sole integrator.`;
-    hive.send({ to: workerId, conversation: `worker-${reqId}`, act: 'request', subject: meta.name, body: `${prefix}${objective}${suffix}` }, 'god');
+    const agyPreamble = raw.provider === 'antigravity'
+      ? '\n\n[AGY FAULT-TOLERANCE — mandatory] You are an antigravity/Gemini worker. Enforce: (1) TIMEOUT: if any AGY CLI call has not produced output for 5 minutes, kill it and report the timeout to god; (2) QUOTA: on seeing "429 Resource exhausted", "QUOTA_EXCEEDED", or "rateLimitExceeded" on stderr, immediately run `export GEMINI_API_KEY=$GEMINI_API_KEY_2` and retry the failed call once — if GEMINI_API_KEY_2 is empty, stop and inform god the quota is exhausted on both keys; (3) CRAWL: never recursively explore a directory — target specific file paths only; (4) STAGES: between pipeline phases, let stderr flush before starting the next stage.\n'
+      : '';
+    hive.send({ to: workerId, conversation: `worker-${reqId}`, act: 'request', subject: meta.name, body: `${prefix}${agyPreamble}${objective}${suffix}` }, 'god');
   } catch (e) {
     console.error('[worker] dispatch send failed:', e);
   }

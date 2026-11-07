@@ -117,8 +117,10 @@ export function ThreadsPanel({ agentId }: ThreadsPanelProps) {
               <div style={{ padding: '8px 10px 10px 18px', display: 'flex', flexDirection: 'column', gap: 8 }}>
                 {thread.messages.map(m => {
                   const isExp = expanded[m.id];
-                  const long = m.body.length > 120;
-                  const shown = isExp || !long ? m.body : m.body.slice(0, 120) + '…';
+                  // Agents can send a structured (object) body; stringify so React never gets a non-child object.
+                  const bodyText = typeof m.body === 'string' ? m.body : JSON.stringify(m.body ?? '', null, 2);
+                  const long = bodyText.length > 120;
+                  const shown = isExp || !long ? bodyText : bodyText.slice(0, 120) + '…';
                   return (
                     <div key={m.id} style={{ borderLeft: '2px solid var(--cth-ink-100)', paddingLeft: 8 }}>
                       <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>

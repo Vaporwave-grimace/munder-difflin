@@ -663,6 +663,38 @@ export class HiveManager {
     // on every bootstrap so it tracks code changes.
     mkdirSync(join(root, 'bin'), { recursive: true });
     writeFileSync(this.shimPath()!, HOOK_SHIM, 'utf8');
+    // Windows: write hook shims at no-space paths under ~/.claude/hooks/.
+    // Two shims for two callers:
+    //   cth-hook.cmd — statusLine (Claude Code runs it via cmd.exe in the terminal)
+    //   cth-hook.sh  — hook events (Claude Code runs them via /usr/bin/bash on Windows
+    //                  with Git Bash; backslashes in the command string are eaten as
+    //                  escape chars, and bash cannot execute .cmd files at all)
+    // The .sh shim invokes Electron-as-Node directly (same as hive-node.cmd) so it
+    // works even when system `node` is absent from the bash PATH.
+    if (process.platform === 'win32') {
+      const hooksDir = join(homedir(), '.claude', 'hooks');
+      mkdirSync(hooksDir, { recursive: true });
+      writeFileSync(
+        join(hooksDir, 'cth-hook.cmd'),
+        '@echo off\r\ncall "%HIVE_ROOT%\\bin\\hive-node.cmd" "%HIVE_ROOT%\\bin\\cth-hook.cjs" %*\r\n',
+        'utf8'
+      );
+      // bash shim: execPath has Windows backslashes; inside double-quotes in a
+      // POSIX script, \X before non-special chars is kept literally — no escaping needed.
+      writeFileSync(
+        join(hooksDir, 'cth-hook.sh'),
+        `#!/bin/sh\nELECTRON_RUN_AS_NODE=1 exec "${process.execPath}" "$HIVE_ROOT/bin/cth-hook.cjs" "$@"\n`,
+        'utf8'
+      );
+      // AGY (Antigravity CLI) hook shim — same no-space path trick.
+      // AGY runs hooks via cmd.exe; quotes in the command string are mangled,
+      // so hooks.json must use this no-space wrapper and pass the event via %*.
+      writeFileSync(
+        join(hooksDir, 'agy-hook.cmd'),
+        `@echo off\r\ncall "${this.root()}\\bin\\hive-node.cmd" "${this.root()}\\bin\\agy-hook.cjs" %*\r\n`,
+        'utf8'
+      );
+    }
     // The proxy-bridge sidecar for hookless CLIs (qwen). Same refresh policy.
     writeFileSync(this.proxyShimPath()!, PROXY_BRIDGE_SHIM, 'utf8');
     // The bundled-node launcher every shim above is invoked through — MUST be
@@ -1000,7 +1032,7 @@ export class HiveManager {
     if (sock && shim) {
       env.HIVE_SOCK = sock;
       const settingsPath = join(dir, 'settings.json');
-      this.writeJson(settingsPath, this.hookSettings(shim, meta.cwd, opts.mcpDefaults, opts.theme, this.sandboxWritableDirs(meta, dir, root, opts.extraWritableDirs)));
+      this.writeJson(settingsPath, this.hookSettings(shim, meta.cwd, opts.mcpDefaults, opts.theme, this.sandboxWritableDirs(meta, dir, root, opts.extraWritableDirs), meta.id));
       args.push('--settings', settingsPath);
     }
     return { args, env };
@@ -1242,15 +1274,38 @@ export class HiveManager {
     return Array.from(new Set(out));
   }
 
-  private hookSettings(shim: string, cwd: string, cfg: McpDefaultsMap, theme?: 'light' | 'dark', writableDirs: string[] = []): unknown {
+  private hookSettings(shim: string, cwd: string, cfg: McpDefaultsMap, theme?: 'light' | 'dark', writableDirs: string[] = [], agentId?: string): unknown {
     // Bundled node, NOT bare `node` — see nodeLauncherPath(). Claude runs each of
     // these through `sh -c` with a stripped PATH, where `node` is often absent.
-    const cmd = this.nodeRun(shim);
+    // Windows has TWO callers that need different shims (both written in ensureHive):
+    //   hookCmd  — hook events run via /usr/bin/bash (Git Bash). Backslashes in the
+    //              JSON command string are eaten as bash escape chars, so we use the
+    //              .sh shim at a POSIX/MSYS2 path (/c/Users/…) with no backslashes.
+    //              The .sh shim invokes Electron-as-Node directly (ELECTRON_RUN_AS_NODE=1).
+    //   statusCmd — statusLine runs in the terminal (cmd.exe context). Use .cmd.
+    let hookCmd: string;
+    let statusCmd: string;
+    if (process.platform === 'win32') {
+      // Convert Windows path to MSYS2/Git Bash format: C:\Users\… → /c/Users/…
+      const posixHome = homedir()
+        .replace(/\\/g, '/')
+        .replace(/^([A-Za-z]):\//, (_, d) => `/${d.toLowerCase()}/`);
+      hookCmd = `${posixHome}/.claude/hooks/cth-hook.sh`;
+      statusCmd = join(homedir(), '.claude', 'hooks', 'cth-hook.cmd');
+    } else {
+      hookCmd = this.nodeRun(shim);
+      statusCmd = hookCmd;
+    }
     const entry = (matcher?: string) => ({
       ...(matcher ? { matcher } : {}),
-      hooks: [{ type: 'command', command: cmd }]
+      hooks: [{ type: 'command', command: hookCmd }]
     });
-    const mcpServers = this.buildDefaultMcpServers(cwd, cfg);
+    const mcpServers: Record<string, unknown> = { ...this.buildDefaultMcpServers(cwd, cfg) };
+    // Hive-internal HTTP MCP server for persistent agent memory (OpenViking).
+    // Per-agent namespace is propagated via X-OpenViking-User header.
+    if (agentId) {
+      mcpServers['openviking'] = { type: 'http', url: 'http://localhost:1933/mcp', headers: { 'X-OpenViking-User': agentId } };
+    }
     return {
       // Match the TUI's truecolor palette to the harness terminal theme —
       // PER SESSION, so the user's global Claude theme (their own terminals
@@ -1274,7 +1329,7 @@ export class HiveManager {
       // the only clean programmatic source for the session's REAL context
       // window. The shim prints a compact in-terminal gauge and forwards the
       // payload to the harness (agent-card context gauge, exact limit).
-      statusLine: { type: 'command', command: `${cmd} --status`, padding: 0 },
+      statusLine: { type: 'command', command: `${statusCmd} --status`, padding: 0 },
       // Native OS sandbox for Bash subprocesses (macOS Seatbelt / Linux bubblewrap).
       // Auto mode spawns with `--permission-mode bypassPermissions`, which only
       // silences PROMPTS; the sandbox is a separate, opt-in layer that was never
@@ -2099,16 +2154,19 @@ export class HiveManager {
     mkdirSync(join(root, 'bin'), { recursive: true });
     writeFileSync(shim, AGY_HOOK_SHIM, 'utf8');
     // Bundled node, not bare `node` — agy's hooks run with a stripped PATH too.
-    const command = (event: string) => process.platform === 'win32'
-      ? this.nodeRunUnquoted(shim, event)
+    // On Windows, AGY runs hooks via cmd.exe and mangles embedded quotes, so we
+    // use a no-space shim at ~/.claude/hooks/agy-hook.cmd (written by ensureHive).
+    const agyShim = process.platform === 'win32'
+      ? join(homedir(), '.claude', 'hooks', 'agy-hook.cmd')
+      : null;
+    const command = (event: string) => agyShim
+      ? `${agyShim} ${event}`
       : this.nodeRun(shim, event);
     const tool = (event: string) => ({
       matcher: '*',
       hooks: [{ type: 'command', command: command(event), timeout: 0 }]
     });
-    const plain = (event: string) => ({
-      hooks: [{ type: 'command', command: command(event), timeout: 0 }]
-    });
+    const plain = (event: string) => ({ type: 'command', command: command(event), timeout: 0 });
     const group = {
       PreToolUse: [tool('PreToolUse')],
       PostToolUse: [tool('PostToolUse')],
