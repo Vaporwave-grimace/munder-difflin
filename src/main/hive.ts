@@ -794,7 +794,8 @@ export class HiveManager {
     if (opts.skillsDir) this.copyBundledSkills(opts.skillsDir, join(dir, '.claude', 'skills'));
 
     const memory = join(dir, 'memory.md');
-    if (!existsSync(memory)) {
+    const migrated = join(dir, 'memory.md.migrated');
+    if (!existsSync(memory) && !existsSync(migrated)) {
       writeFileSync(memory, `# Memory — ${meta.name} (${meta.id})\n\n_Append durable facts, decisions, and context below._\n`, 'utf8');
     }
     ensureMineIgnore(dir); // keep settings.json / cursor / messages out of mempalace's index
@@ -3020,7 +3021,7 @@ only thing that moves messages between agents.
 
 ## Your workspace — \`agents/<your-id>/\`
 - \`identity.md\`  — who you are (read-only; the harness writes it).
-- \`memory.md\`    — your long-term memory. Read at the start of a task; append to it as you learn.
+- \`memory.md.migrated\` — archived legacy memory (read-only; migrated to OpenViking).
 - \`inbox/\`       — messages addressed to you. Read them at the start of a task.
 - \`inbox/.done/\` — move a message here once you've handled it.
 - \`outbox/\`      — drop messages here to send them. The harness delivers them.
@@ -3144,6 +3145,11 @@ OFF by default, because every worker you start spends tokens nobody approved. Wh
 request is NOT failed or deleted, it waits in \`spawn-requests/\` and runs if the operator turns it on.
 If a request of yours has sat there without moving, that is why, and it is a decision to raise with the
 human rather than retry. Route work to an agent already on the floor first either way.
+
+## Long-term memory (OpenViking)
+OpenViking is your long-term memory. Do not read or write memory.md — it has been
+migrated. Store and retrieve durable facts through the OpenViking MCP tools wired in
+your \`settings.json\`. Your memory namespace is \`viking://user/<agent-id>/\`.
 
 ## Semantic memory (optional — when \`mempalace\` is installed)
 When \`MEMPALACE_PALACE_PATH\` is set in your environment, the hive shares a
