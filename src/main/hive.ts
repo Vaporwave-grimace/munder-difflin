@@ -21,7 +21,8 @@
 import {
   existsSync, mkdirSync, readFileSync, writeFileSync, renameSync,
   readdirSync, statSync, lstatSync, realpathSync, rmSync, appendFileSync,
-  symlinkSync, unlinkSync, copyFileSync, cpSync, chmodSync
+  symlinkSync, unlinkSync, copyFileSync, cpSync, chmodSync,
+  openSync, readSync, closeSync, fstatSync
 } from 'node:fs';
 import { join, dirname, basename, isAbsolute, relative } from 'node:path';
 import { homedir } from 'node:os';
@@ -218,6 +219,28 @@ function shortRand(): string {
   return randomBytes(3).toString('hex');
 }
 
+export const OPENVIKING_URL = 'http://localhost:1933/mcp';
+
+/** OpenViking credentials, read from the user's own Claude settings so the key is
+ *  never copied into the repo or the Drive-synced hive dir. Agents receive it only
+ *  through the OPENVIKING_API_KEY env var, referenced by name in their configs. */
+export function vikingAuth(): { apiKey?: string; account: string } {
+  try {
+    const raw = readFileSync(join(homedir(), '.claude', 'settings.json'), 'utf8');
+    const h = (JSON.parse(raw) as { mcpServers?: { openviking?: { headers?: Record<string, string> } } })
+      .mcpServers?.openviking?.headers ?? {};
+    return { apiKey: h['X-API-Key'] || undefined, account: h['X-OpenViking-Account'] || 'default' };
+  } catch { return { account: 'default' }; }
+}
+
+/** OpenViking namespace for an agent: a slug of its display name ("Kevin - CFB"
+ *  -> "kevin-cfb"), NOT the per-spawn agent id, so memory survives respawns and
+ *  every provider reads/writes the same viking://user/<role>/ tree. */
+export function vikingUserId(meta: { id: string; name?: string }): string {
+  const slug = (meta.name ?? '').toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '');
+  return slug || meta.id;
+}
+
 /** Non-memory files `mempalace mine` must not ingest (Claude Code hooks config,
  *  cursor, raw inbox/outbox JSON). `mempalace mine` honors .gitignore, so we drop
  *  one in each agent dir; written on birth here and refreshed by the mine loop.
@@ -382,6 +405,26 @@ function pruneCrashLogs(dir: string): void {
       try { unlinkSync(join(dir, stale)); } catch { /* already gone, or not ours */ }
     }
   } catch { /* unreadable directory is not worth failing an exit path over */ }
+}
+
+/** Last `n` non-empty lines of a file. Reads a tail window, doubled until it
+ *  holds more than n lines or covers the file, instead of the whole log. */
+function readTailLines(path: string, n: number): string[] {
+  const fd = openSync(path, 'r');
+  try {
+    const size = fstatSync(fd).size;
+    let win = 64 * 1024;
+    for (;;) {
+      const len = Math.min(win, size);
+      const buf = Buffer.alloc(len);
+      readSync(fd, buf, 0, len, size - len);
+      const lines = buf.toString('utf8').split('\n');
+      if (len < size) lines.shift(); // first element may be a partial line
+      const full = lines.filter(Boolean);
+      if (full.length > n || len >= size) return full.slice(-n);
+      win *= 2;
+    }
+  } finally { closeSync(fd); }
 }
 
 export class HiveManager {
@@ -839,6 +882,7 @@ export class HiveManager {
       HIVE_ROOT: root,
       AGENT_DIR: dir
     };
+    { const k = vikingAuth().apiKey; if (k) env.OPENVIKING_API_KEY = k; }
     // The bundled-node launcher, so an agent can run the hive's .cjs helpers (KG
     // CLI, Slack reply helper) even when `node` is not on its PATH. Invoking the
     // Electron binary directly would open a second app window, so this must stay
@@ -904,7 +948,7 @@ export class HiveManager {
           if (desc.kind === 'hooks') {
             if (desc.shim === 'agy') this.installAgyHooks();
             else if (desc.shim === 'codex') {
-              env.CODEX_HOME = this.installCodexHooks(dir, meta.id);
+              env.CODEX_HOME = this.installCodexHooks(dir, meta.id, vikingUserId(meta));
               // Codex refuses to run hooks from a config dir without persisted
               // "hook trust" (normally an interactive gate). Our hooks.json is
               // hive-authored inside an isolated CODEX_HOME, so we bypass that gate
@@ -943,7 +987,7 @@ export class HiveManager {
             else if (desc.shim === 'gemini') {
               // Point only this worker at a per-agent system settings file so
               // the bridge is trusted and ~/.gemini/settings.json stays untouched.
-              env.GEMINI_CLI_SYSTEM_SETTINGS_PATH = this.installGeminiHooks(dir);
+              env.GEMINI_CLI_SYSTEM_SETTINGS_PATH = this.installGeminiHooks(dir, vikingUserId(meta));
             }
             else if (desc.shim === 'grok') this.installGrokHooks();
           } else if (desc.kind === 'proxy') {
@@ -1033,7 +1077,7 @@ export class HiveManager {
     if (sock && shim) {
       env.HIVE_SOCK = sock;
       const settingsPath = join(dir, 'settings.json');
-      this.writeJson(settingsPath, this.hookSettings(shim, meta.cwd, opts.mcpDefaults, opts.theme, this.sandboxWritableDirs(meta, dir, root, opts.extraWritableDirs), meta.id));
+      this.writeJson(settingsPath, this.hookSettings(shim, meta.cwd, opts.mcpDefaults, opts.theme, this.sandboxWritableDirs(meta, dir, root, opts.extraWritableDirs), vikingUserId(meta)));
       args.push('--settings', settingsPath);
     }
     return { args, env };
@@ -1305,7 +1349,7 @@ export class HiveManager {
     // Hive-internal HTTP MCP server for persistent agent memory (OpenViking).
     // Per-agent namespace is propagated via X-OpenViking-User header.
     if (agentId) {
-      mcpServers['openviking'] = { type: 'http', url: 'http://localhost:1933/mcp', headers: { 'X-OpenViking-User': agentId } };
+      mcpServers['openviking'] = { type: 'http', url: OPENVIKING_URL, headers: { 'X-API-Key': '${OPENVIKING_API_KEY}', 'X-OpenViking-Account': vikingAuth().account, 'X-OpenViking-User': agentId } };
     }
     return {
       // Match the TUI's truecolor palette to the harness terminal theme —
@@ -2196,7 +2240,7 @@ export class HiveManager {
    *  The system settings path is per agent. Gemini merges object and array
    *  settings across layers, so auth and user settings remain in their normal
    *  GEMINI_CLI_HOME while this trusted bridge stays isolated. */
-  private installGeminiHooks(dir: string): string {
+  private installGeminiHooks(dir: string, vikingUser: string): string {
     const home = join(dir, '.gemini-hive');
     const settingsPath = join(home, 'system-settings.json');
     try {
@@ -2216,6 +2260,7 @@ export class HiveManager {
         }]
       });
       const settings = {
+        mcpServers: { openviking: { httpUrl: OPENVIKING_URL, headers: { 'X-API-Key': '${OPENVIKING_API_KEY}', 'X-OpenViking-Account': vikingAuth().account, 'X-OpenViking-User': vikingUser } } },
         hooksConfig: { enabled: true, notifications: false },
         hooks: {
           SessionStart: [hook('session-start')],
@@ -2249,7 +2294,7 @@ export class HiveManager {
    *  ~/.codex/auth.json is linked in and their config.toml is copied + extended
    *  (login + model/provider/trust settings still apply).
    *  Returns the CODEX_HOME path for the caller to put in the worker's env. */
-  private installCodexHooks(dir: string, agentId: string): string {
+  private installCodexHooks(dir: string, agentId: string, vikingUser: string): string {
     const home = join(dir, '.codex');
     try {
       mkdirSync(home, { recursive: true });
@@ -2319,6 +2364,7 @@ export class HiveManager {
           config += `\n[[hooks.${ev}]]\n[[hooks.${ev}.hooks]]\ntype = "command"\ncommand = ${JSON.stringify(command)}\ntimeout = 30\n`;
         }
       }
+      config += `\n# --- munder-hive OpenViking memory (auto-generated; do not edit) ---\n[mcp_servers.openviking]\nurl = ${JSON.stringify(OPENVIKING_URL)}\nhttp_headers = { "X-OpenViking-Account" = ${JSON.stringify(vikingAuth().account)}, "X-OpenViking-User" = ${JSON.stringify(vikingUser)} }\nenv_http_headers = { "X-API-Key" = "OPENVIKING_API_KEY" }\n`;
       writeFileSync(join(home, 'config.toml'), config, 'utf8');
 
       // Keep each worker's CODEX_HOME isolated while putting its rollout data
@@ -2722,8 +2768,8 @@ export class HiveManager {
   logTail(n = 200): unknown[] {
     const root = this.root();
     if (!root || !existsSync(join(root, 'log.jsonl'))) return [];
-    const lines = readFileSync(join(root, 'log.jsonl'), 'utf8').trim().split('\n').filter(Boolean);
-    return lines.slice(-n).map((l) => { try { return JSON.parse(l); } catch { return { raw: l }; } });
+    const lines = readTailLines(join(root, 'log.jsonl'), n);
+    return lines.map((l) => { try { return JSON.parse(l); } catch { return { raw: l }; } });
   }
 
   private listMessages(dir: string): HiveMessage[] {
@@ -3149,7 +3195,7 @@ human rather than retry. Route work to an agent already on the floor first eithe
 ## Long-term memory (OpenViking)
 OpenViking is your long-term memory. Do not read or write memory.md — it has been
 migrated. Store and retrieve durable facts through the OpenViking MCP tools wired in
-your \`settings.json\`. Your memory namespace is \`viking://user/<agent-id>/\`.
+your \`settings.json\`. Your memory namespace is \`viking://user/<your-name-slug>/\` (your display name lowercased, e.g. \`kevin-cfb\`); the MCP server sets it for you.
 
 ## Semantic memory (optional — when \`mempalace\` is installed)
 When \`MEMPALACE_PALACE_PATH\` is set in your environment, the hive shares a

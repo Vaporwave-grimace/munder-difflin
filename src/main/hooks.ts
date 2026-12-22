@@ -20,6 +20,7 @@ import type { ControlRegistry } from './control';
 import type { CircuitBreaker } from './breaker';
 import { estimateCostUsd } from './pricing';
 import { validateHookEvent } from '../shared/hookEvents';
+import { journalStop } from './vikingJournal';
 
 /** Maximum JSON payload bytes in one newline-delimited hook frame. */
 const MAX_HOOK_FRAME_BYTES = 256 * 1024;
@@ -495,6 +496,7 @@ export class HookServer {
       // user was answering a question. Inbox files remain durable; the renderer
       // wakes the agent later through its guarded idle-only delivery path.
       this.notify(agentId ?? 'Agent', 'finished — idle');
+      if (event === 'Stop') { try { journalStop(this.hive.registry().agents[agentId], p); } catch { /* best-effort */ } }
       this.emit(agentId, event, p);
       return {};
     }
