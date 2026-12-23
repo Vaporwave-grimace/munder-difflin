@@ -5382,6 +5382,10 @@ function onSystemResume(reason: string): void {
 }
 
 app.whenReady().then(() => {
+  // A second instance lost the single-instance lock and is quitting. It must not
+  // run init: it would bind its own hook server on the same per-root pipe and
+  // steal it from the live instance (hooks "REPLACED"/EADDRINUSE, cost unrecorded).
+  if (!gotInstanceLock) return;
   // Realtime Michael mic-gate hygiene (rt-8 / Pam rt-10 nit): the voice session
   // opens the mic permission gate by persisting realtimeVoiceEnabled=true and
   // closes it on disconnect — but a hard crash/reload mid-session skips that
