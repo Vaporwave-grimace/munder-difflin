@@ -12,9 +12,10 @@
  * never wait on the network.
  */
 import { existsSync, readFileSync, writeFileSync, mkdirSync } from 'node:fs';
-import { dirname } from 'node:path';
+import { dirname, join } from 'node:path';
+import { exec } from 'node:child_process';
 import { getText } from './fetchText';
-import { parseModelCatalog, type ModelCatalog } from '../shared/modelCatalogPayload';
+import { parseModelCatalog, parseAgyModels, CATALOG_SCHEMA_VERSION, type ModelCatalog, type CatalogModel } from '../shared/modelCatalogPayload';
 
 const CATALOG_URL =
   'https://raw.githubusercontent.com/chaitanyagiri/munder-difflin/main/docs/model-catalog.json';
@@ -33,7 +34,7 @@ export interface RemoteCatalogResult {
   stale: boolean;
 }
 
-export async function loadModelCatalog(
+async function loadRemoteCatalog(
   cachePath: string,
   opts: { force?: boolean } = {}
 ): Promise<RemoteCatalogResult> {
@@ -71,4 +72,56 @@ export async function loadModelCatalog(
     if (cached) return { catalog: cached.catalog, fetchedAt: cached.fetchedAt, stale: true };
     return { catalog: null, fetchedAt: 0, stale: true };
   }
+}
+
+// ─── live Antigravity list ──────────────────────────────────────────────────
+// `agy models` is the source of truth for what `agy --model` accepts, and it
+// changes without an app release (Gemini 3.x Flash vanished from it). So the
+// Antigravity picker is overlaid with its output, ahead of both the remote and
+// the baked list. Failure (agy missing, offline, timeout) falls back to the last
+// good list on disk, then to whatever the remote/baked catalog says.
+
+let agyMemo: { at: number; models: CatalogModel[] } | null = null;
+
+function runAgyModels(): Promise<string | null> {
+  return new Promise((resolve) => {
+    // `agy` resolves via PATH; a shell lets Windows find agy.exe/.cmd shims.
+    exec('agy models', { timeout: 20_000, windowsHide: true }, (err, stdout) =>
+      resolve(err ? null : String(stdout)));
+  });
+}
+
+async function liveAntigravity(cachePath: string, force: boolean): Promise<CatalogModel[] | null> {
+  if (agyMemo && !force && Date.now() - agyMemo.at < TTL_MS) return agyMemo.models;
+  const file = join(dirname(cachePath), 'agy-models.json');
+  const fresh = parseAgyModels(await runAgyModels());
+  if (fresh) {
+    agyMemo = { at: Date.now(), models: fresh };
+    try { mkdirSync(dirname(file), { recursive: true }); writeFileSync(file, JSON.stringify(fresh)); } catch { /* optimisation */ }
+    return fresh;
+  }
+  try {
+    // Re-validate on read, same as the remote cache.
+    const raw = JSON.parse(readFileSync(file, 'utf8'));
+    const again = parseModelCatalog({ version: CATALOG_SCHEMA_VERSION, providers: { antigravity: raw } });
+    return again?.providers.antigravity ?? null;
+  } catch { return null; }
+}
+
+export async function loadModelCatalog(
+  cachePath: string,
+  opts: { force?: boolean } = {}
+): Promise<RemoteCatalogResult> {
+  const [remote, agy] = await Promise.all([
+    loadRemoteCatalog(cachePath, opts),
+    liveAntigravity(cachePath, opts.force === true)
+  ]);
+  if (!agy) return remote;
+  return {
+    ...remote,
+    catalog: {
+      version: CATALOG_SCHEMA_VERSION,
+      providers: { ...(remote.catalog?.providers ?? {}), antigravity: agy }
+    }
+  };
 }

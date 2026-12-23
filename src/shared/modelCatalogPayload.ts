@@ -109,6 +109,27 @@ function parseKey(key: string): string | null {
 }
 
 /**
+ * Parse `agy models` stdout into the Antigravity picker rows, or null if nothing
+ * usable. Each model line is `<slug>\t<Display Label>`; the "Fetching available
+ * models..." banner has no tab and is skipped. `agy --model` accepts either the
+ * slug or the label (verified); the slug is used as the id because it has no
+ * spaces or parens to quote. Goes through the same caps as the remote payload,
+ * since the id still lands on a spawn command line.
+ */
+export function parseAgyModels(stdout: unknown): CatalogModel[] | null {
+  if (typeof stdout !== 'string') return null;
+  const rows: unknown[] = [{ label: 'CLI default' }];
+  for (const line of stdout.split(/\r?\n/)) {
+    const [slug, label] = line.split('\t');
+    if (!label || !/^[a-z0-9][a-z0-9._-]*$/i.test(slug.trim())) continue;
+    rows.push({ id: slug.trim(), label: label.trim() });
+  }
+  if (rows.length === 1) return null;
+  const parsed = parseModelCatalog({ version: CATALOG_SCHEMA_VERSION, providers: { antigravity: rows } });
+  return parsed?.providers.antigravity ?? null;
+}
+
+/**
  * Turn whatever came off the network into a catalog, or null.
  *
  * A provider survives only if its value is an array AND either that array was

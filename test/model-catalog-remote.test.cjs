@@ -198,3 +198,24 @@ test('the version filter still runs over remote entries', () => {
     delete globalThis.__APP_VERSION__;
   }
 });
+
+// ─── live `agy models` parsing ──────────────────────────────────────────────
+
+test('agy models stdout becomes slug-id rows behind a CLI default', () => {
+  const { parseAgyModels } = loadTs('src/shared/modelCatalogPayload.ts');
+  const rows = parseAgyModels(
+    'Fetching available models...\ngemini-4-neon-low\tGemini Neon (Low)\nclaude-opus-5-5-high\tClaude Opus 5.5 (High)\n');
+  assert.deepEqual(rows, [
+    { label: 'CLI default' },
+    { label: 'Gemini Neon (Low)', id: 'gemini-4-neon-low' },
+    { label: 'Claude Opus 5.5 (High)', id: 'claude-opus-5-5-high' }
+  ]);
+});
+
+test('agy models garbage or empty output yields null, never a half list', () => {
+  const { parseAgyModels } = loadTs('src/shared/modelCatalogPayload.ts');
+  assert.equal(parseAgyModels('Fetching available models...\n'), null);
+  assert.equal(parseAgyModels(''), null);
+  assert.equal(parseAgyModels(undefined), null);
+  assert.equal(parseAgyModels('bad slug; rm -rf\tEvil\n'), null);
+});
