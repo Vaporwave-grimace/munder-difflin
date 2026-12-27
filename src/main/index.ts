@@ -241,6 +241,9 @@ const hive = new HiveManager(
     try { wc.send(channel, payload); return true; } catch { return false; }
   }
 );
+// The hive repo can sit on a network drive where `git add -A` takes ~30 s; keep
+// that off the main thread so sockets and timers (hook server probe) stay live.
+hive.setAsyncCommits(true);
 // #7C — operator control state (pause/gate/steer/halt), read by the HookServer
 // when deciding hook returns.
 const control = new ControlRegistry();

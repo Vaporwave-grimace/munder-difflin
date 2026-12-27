@@ -94,7 +94,10 @@ const sameMark = (a: FileMark | null, b: FileMark | null): boolean =>
 
 /** Who answers at the path: nobody (missing, or a stale file from a crashed
  *  run), a stranger (another live instance — never touched), or us. */
-type PathOwner = 'nobody' | 'other' | 'self';
+/** 'silent' = something accepted our connection but never answered the ping in
+ *  time. That is NOT evidence of a stranger: a main thread blocked on a slow
+ *  synchronous call (git on a network drive) cannot answer its own probe. */
+type PathOwner = 'nobody' | 'other' | 'self' | 'silent';
 
 export class HookServer {
   private server: Server | null = null;
@@ -201,6 +204,10 @@ export class HookServer {
       // Definitive check: does connecting to the path reach US?
       const owner = await this.probe(sock);
       if (owner === 'self') { this.mark = markOf(sock); return this.health(); }
+      // Connected but unanswered: could be our own blocked loop. Keep the listener
+      // (abandoning it would hold the pipe name and make every rebind EADDRINUSE);
+      // the next beat probes again.
+      if (owner === 'silent') return this.health();
       const code = owner === 'other' ? 'REPLACED' : 'ENOENT';
       this.detach(owner === 'other');
       console.error(`[hive] hook socket LOST (${code}): ${sock} no longer reaches our listener — every hook has been allowed meanwhile`);
@@ -332,8 +339,8 @@ export class HookServer {
           finish(r.pong === nonce && r.instance === this.instanceId ? 'self' : 'other');
         } catch { finish('other'); }
       });
-      c.on('error', () => finish(connected ? 'other' : 'nobody'));
-      setTimeout(() => finish(connected ? 'other' : 'nobody'), timeoutMs).unref();
+      c.on('error', () => finish(connected ? 'silent' : 'nobody'));
+      setTimeout(() => finish(connected ? 'silent' : 'nobody'), timeoutMs).unref();
     });
   }
 

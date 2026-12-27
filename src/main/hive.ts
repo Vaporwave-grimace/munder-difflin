@@ -2994,23 +2994,110 @@ export class HiveManager {
     console.warn('[hive] untracked previously-committed Codex homes from the hive repo');
   }
 
+  /** When true, commit() never blocks the caller: it queues and a single
+   *  background committer runs git asynchronously. The app turns this on because
+   *  the hive can live on a slow network drive (Google Drive: `git add -A` took
+   *  ~34 s there), and spawnSync on the Electron main thread froze every timer
+   *  and socket — including the hook server's own ownership probe. Off by
+   *  default so tests keep the synchronous "quiescent after commit()" contract. */
+  private asyncCommits = false;
+  setAsyncCommits(on: boolean): void { this.asyncCommits = on; }
+  /** Latest queued message (messages coalesce: one commit covers all changes). */
+  private queuedCommit: string | null = null;
+  private commitRunning = false;
+  private commitIdle: Promise<void> = Promise.resolve();
+
+  /** Resolves once the background committer has drained. For teardown/tests. */
+  flushCommits(): Promise<void> { return this.commitIdle; }
+
+  private gitAsync(args: string[], cwd: string, timeoutMs = 120_000): Promise<{ ok: boolean; out: string; err: string }> {
+    return new Promise((resolve) => {
+      let out = '';
+      let err = '';
+      let done = false;
+      const fin = (ok: boolean): void => { if (!done) { done = true; clearTimeout(timer); resolve({ ok, out, err }); } };
+      const child = spawn('git', ['-c', 'commit.gpgsign=false', '-c', 'gc.autoDetach=false', '-c', 'user.name=Hive', '-c', 'user.email=hive@local', ...args], { cwd, windowsHide: true });
+      const timer = setTimeout(() => { err += `\n[hive] git ${args[0]} timed out after ${timeoutMs}ms`; try { child.kill(); } catch { /* noop */ } fin(false); }, timeoutMs);
+      child.stdout?.setEncoding('utf8').on('data', (d: string) => { out += d; });
+      child.stderr?.setEncoding('utf8').on('data', (d: string) => { err += d; });
+      child.on('error', (e) => { err += String(e); fin(false); });
+      child.on('close', (code) => fin(code === 0));
+    });
+  }
+
+  private async untrackAsync(root: string): Promise<void> {
+    if (!this.untrackedCostLedger) {
+      this.untrackedCostLedger = true;
+      const t = await this.gitAsync(['ls-files', '--', 'cost-ledger.jsonl'], root);
+      if (t.ok && t.out.trim()) {
+        await this.gitAsync(['rm', '--cached', '-q', '--ignore-unmatch', '--', 'cost-ledger.jsonl'], root);
+        console.warn('[hive] untracked the cost ledger from the hive repo');
+      }
+    }
+    if (!this.untrackedCodexHomes) {
+      this.untrackedCodexHomes = true;
+      const agentsDir = join(root, 'agents');
+      if (existsSync(agentsDir)) {
+        try { for (const id of readdirSync(agentsDir)) ensureMineIgnore(join(agentsDir, id)); } catch { /* best-effort */ }
+        const t = await this.gitAsync(['ls-files', '--', 'agents/*/.codex'], root);
+        if (t.ok && t.out.trim()) {
+          await this.gitAsync(['rm', '-r', '--cached', '-q', '--ignore-unmatch', '--', 'agents/*/.codex'], root);
+          console.warn('[hive] untracked previously-committed Codex homes from the hive repo');
+        }
+      }
+    }
+  }
+
+  private async commitAsyncLoop(root: string): Promise<void> {
+    await this.untrackAsync(root);
+    while (this.queuedCommit !== null) {
+      const message = this.queuedCommit;
+      this.queuedCommit = null;
+      let lastErr = '';
+      for (let attempt = 0; attempt < 5; attempt++) {
+        this.clearStaleLock(root);
+        const add = await this.gitAsync(['add', '-A'], root);
+        const commit = await this.gitAsync(['commit', '-q', '-m', message], root);
+        if (commit.ok) { lastErr = ''; break; }
+        const text = commit.out + commit.err;
+        if (/nothing to commit|nothing added to commit/i.test(text)) { lastErr = ''; break; }
+        lastErr = (!add.ok ? add.err : '') || commit.err || commit.out;
+        if (!add.ok || /index\.lock/i.test(commit.err)) { await new Promise((r) => setTimeout(r, 50 * (attempt + 1))); continue; }
+        break;
+      }
+      if (lastErr) console.warn('[hive] commit gave up:', lastErr.trim().slice(0, 500));
+    }
+  }
+
   /** Commit all hive changes. No-op if there is nothing staged. */
   commit(message: string): void {
     const root = this.root();
     if (!root || !existsSync(join(root, '.git'))) return;
+    if (this.asyncCommits) {
+      this.queuedCommit = message;
+      if (!this.commitRunning) {
+        this.commitRunning = true;
+        this.commitIdle = this.commitAsyncLoop(root)
+          .catch((e) => console.warn('[hive] commit loop failed:', e))
+          .finally(() => { this.commitRunning = false; });
+      }
+      return;
+    }
     this.untrackCostLedger(root);
     this.untrackCodexHomes(root);
+    let lastSyncErr = '';
     for (let attempt = 0; attempt < 5; attempt++) {
       this.clearStaleLock(root);
       const add = this.git(['add', '-A'], root);
       const commit = this.git(['commit', '-q', '-m', message], root);
       if (commit.ok) return;
       if (/nothing to commit/i.test(commit.out + commit.err)) return;
+      lastSyncErr = (!add.ok ? add.err : '') || commit.err || commit.out;
       if (!add.ok || /index\.lock/i.test(commit.err)) { sleepSync(50 * (attempt + 1)); continue; }
       console.warn(`[hive] commit gave up after ${attempt + 1} attempts:`, commit.err || commit.out);
       return;
     }
-    console.warn('[hive] commit gave up after 5 attempts');
+    console.warn('[hive] commit gave up after 5 attempts:', lastSyncErr.trim().slice(0, 500));
   }
 
   private clearStaleLock(root: string): void {
